@@ -220,10 +220,11 @@ async function sendToPi(workspaceId: string, surfaceId: string | undefined, mess
   // Send text and Enter as separate exact-argv operations. cmux interprets
   // backslash escapes in send, so reject carriage returns and newlines rather
   // than allowing a message to synthesize extra terminal submissions.
-  if (/[\r\n]/.test(message) || /\\[nr]/.test(message)) throw new Error("Remote Pi messages must be single-line and cannot contain cmux newline escapes.");
+  const flattened = message.replace(/\\[nr]/g, " ").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!flattened) throw new Error("Remote Pi messages must contain visible text after newlines are flattened.");
   const target = surface.ref ?? surface.id;
   const workspaceTarget = workspace.ref ?? workspace.id;
-  await cmux(["send", "--workspace", workspaceTarget, "--surface", target, "--", message]);
+  await cmux(["send", "--workspace", workspaceTarget, "--surface", target, "--", flattened]);
   await cmux(["send-key", "--workspace", workspaceTarget, "--surface", target, "enter"]);
   return { ok: true, workspaceId, surfaceId: surface.id, sessionId: session.sessionId, mode };
 }
@@ -243,7 +244,8 @@ export function buildCmuxTools(): RegisteredTool[] {
     tool("cmux_surface_tail", "Read a bounded terminal tail from a verified Pi-paired cmux surface. Resolves to the current live Pi session for the surface; pass surfaceId and/or sessionId to disambiguate. Terminal output may contain sensitive content.", { ...targetSchema, properties: { ...targetSchema.properties, lines: { type: "number", minimum: 1, maximum: 200 } } }, targetValidator.extend({ lines: z.number().int().min(1).max(200).optional().default(80) }), async ({ workspaceId, surfaceId, sessionId, lines }) => {
       const { workspace, surface, session } = await requirePairedPi(workspaceId, surfaceId, sessionId);
       const content = await cmux(["read-screen", "--workspace", workspace.ref ?? workspace.id, "--surface", surface.ref ?? surface.id, "--lines", String(lines)]);
-      return json({ workspaceId, surfaceId: surface.id, sessionId: session.sessionId, content: content.slice(-OUTPUT_CAP) });
+      const stripped = content.replace(/[\u2500-\u257F]/g, " ");
+      return json({ workspaceId, surfaceId: surface.id, sessionId: session.sessionId, content: stripped.slice(-OUTPUT_CAP) });
     }),
     tool("cmux_pi_prompt", "Submit one single-line prompt to an idle, live Pi process paired with a cmux workspace. Resolves to the current live Pi session for the surface; pass surfaceId and/or sessionId to disambiguate. Fails closed if identity or lifecycle cannot be verified.", { ...targetSchema, properties: { ...targetSchema.properties, message: { type: "string", minLength: 1, maxLength: MAX_MESSAGE_LENGTH } }, required: ["workspaceId", "message"] }, targetValidator.extend({ message: z.string().min(1).max(MAX_MESSAGE_LENGTH) }), async ({ workspaceId, surfaceId, sessionId, message }) => json(await sendToPi(workspaceId, surfaceId, message, "prompt", sessionId))),
     tool("cmux_pi_steer", "Submit one single-line steering message to a running, live Pi process paired with a cmux workspace. Resolves to the current live Pi session for the surface; pass surfaceId and/or sessionId to disambiguate.", { ...targetSchema, properties: { ...targetSchema.properties, message: { type: "string", minLength: 1, maxLength: MAX_MESSAGE_LENGTH } }, required: ["workspaceId", "message"] }, targetValidator.extend({ message: z.string().min(1).max(MAX_MESSAGE_LENGTH) }), async ({ workspaceId, surfaceId, sessionId, message }) => json(await sendToPi(workspaceId, surfaceId, message, "steer", sessionId))),
