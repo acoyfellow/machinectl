@@ -35,6 +35,7 @@ import { hostname } from "node:os";
 import { buildToolRegistry, shutdownTools } from "./tools.js";
 import { catalog } from "./catalog.js";
 import { project } from "./projection.js";
+import { loadDynamicRuntimeConfig, startDynamicRuntime } from "./dynamic-runtime.js";
 import { shutdownAgentSessions } from "./agent-sessions.js";
 import { acquireInstanceLock, InstanceLockedError, type InstanceLock } from "./single-instance.js";
 import type { LaptopFrame, PublishedTool, RegisteredTool, WorkerFrame } from "./protocol.js";
@@ -163,6 +164,7 @@ const dynamic = catalog(publishedToolsFor(REGISTRY), (tools) => {
   socket.send(JSON.stringify({ type: "hello", machineName: MACHINE_NAME, tools }));
 });
 let approved: ReturnType<typeof project> | undefined;
+let dynamicRuntime: ReturnType<typeof startDynamicRuntime> | null = null;
 export function bindApprovedTools(host: Parameters<typeof project>[1]) {
   if (approved) throw Error("already bound");
   const bound = project(dynamic, host);
@@ -261,6 +263,7 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>): 
         tools: dynamic.snapshot(),
       };
       ws.send(JSON.stringify(hello));
+      dynamicRuntime?.reconcile();
       // Mark the connection stable after STABLE_CONNECTION_MS without
       // a drop; that resets the backoff for next time.
       if (connectionStableTimer) clearTimeout(connectionStableTimer);
@@ -433,6 +436,11 @@ try {
 process.on("exit", releaseInstanceLock);
 
 banner();
+const dynCfg = loadDynamicRuntimeConfig(MACHINE_NAME);
+if (dynCfg) {
+  dynamicRuntime = startDynamicRuntime({ ...dynCfg, log }, bindApprovedTools);
+  log(`dynamic tool runtime active (dir=${dynCfg.dir}, owner=${dynCfg.owner})`);
+}
 
 runForever().then(() => {
   HAND_CLIENT?.stop();
