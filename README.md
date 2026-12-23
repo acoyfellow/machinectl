@@ -420,6 +420,22 @@ Set `MACHINECTL_ENABLE_CMUX=1` to publish the cmux adapter. The adapter calls th
 
 Mutating tools fail closed when the workspace/surface mapping is stale, ambiguous, not a terminal, not paired by the cmux Pi extension, or no longer owned by a live Pi process. Prompt text and terminal output are content-redacted from relay audit receipts.
 
+### Virtual iPhone (vphone)
+
+Set `MACHINECTL_ENABLE_VPHONE=1` to publish the adapter for [vphone-cli](https://github.com/Lakr233/vphone-cli), which runs a virtual iPhone on Apple silicon. The adapter uses the private local Unix socket of a running VM. The network cannot connect to this socket, and callers cannot send other vphone requests through it.
+
+| Tool | Purpose |
+|---|---|
+| `vphone_status` | Check that the VM is running and that the guest answers. |
+| `vphone_screenshot` | Capture the full-resolution phone screen as an image data URL. |
+| `vphone_tap` | Tap at pixel coordinates from the screenshot. |
+| `vphone_swipe` | Swipe between two pixel coordinates from the screenshot. |
+| `vphone_open_url` | Open one absolute URL with its default handler. |
+
+machinectl looks for the socket at `VPHONE_SOCK` only, if you set it. If not, it tries `~/.vphone/vm/vphone.sock`, then `./vm/vphone.sock`, then `~/.vphone/machines/<name>/vphone.sock` when exactly one machine has a socket.
+
+The tools fail closed. The error starts with a code, for example `VPHONE_SOCK_MISSING` when there is no socket or `VPHONE_NOT_RUNNING` when nothing listens on it. A successful tap, swipe, or URL means that vphone accepted the request. Take a screenshot to verify the effect.
+
 ## Code Mode
 
 `machinectl` exposes a small underlying computer capability set. Code Mode is a natural higher-level interface for clients that support it: a client can expose one isolated `code` tool that orchestrates `shell`, desktop controls and `harness_*` operations without repeated model/tool round trips.
@@ -456,6 +472,9 @@ That orchestration layer belongs in the authenticated client or relay. The daemo
 | `MACHINECTL_CMUX_BIN` | `cmux` | The path to the cmux CLI. machinectl calls it directly, without a shell. |
 | `MACHINECTL_CMUX_PI_SESSION_STORE` | `~/.cmuxterm/pi-hook-sessions.json` | Override the cmux Pi pairing store path, primarily for tests. |
 | `MACHINECTL_CMUX_PASSWORD_FILE` | unset | The local file with mode `0600` that contains the cmux socket secret. machinectl does not send this secret to the relay. |
+| `MACHINECTL_ENABLE_VPHONE` | unset | Set to `1` or `true` to publish the controls for a local virtual iPhone. |
+| `VPHONE_SOCK` | discovered | The path to the vphone control socket. If you set it, machinectl does not try other paths. |
+| `MACHINECTL_VPHONE_TIMEOUT_MS` | `15000` | The time limit for one vphone request. A swipe also gets its own duration. |
 | `MACHINECTL_PI_MAX_SESSIONS` | `4` | Maximum concurrently active pi RPC sessions. |
 | `MACHINECTL_PI_MAX_RUNTIME_MS` | `7200000` | Maximum lifetime of a tracked pi process. |
 | `MACHINECTL_PI_STOP_GRACE_MS` | `5000` | Grace period before force-killing a stopped pi process group. |
