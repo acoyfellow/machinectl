@@ -10,6 +10,7 @@ import { accessibilityAction, accessibilityQuery } from "./accessibility.js";
 import { buildCmuxTools } from "./cmux.js";
 import { childEnv } from "./child-env.js";
 import type { RegisteredTool, ToolHandler } from "./protocol.js";
+import { buildVphoneTools } from "./vphone.js";
 
 const SHELL_TIMEOUT_MS = boundedInt("MACHINECTL_SHELL_TIMEOUT", 60_000, 1_000, 24 * 60 * 60 * 1000);
 const SHELL_OUTPUT_CAP = 256 * 1024;
@@ -545,5 +546,5 @@ function run(command: string, args: string[]): Promise<{ code: number | null; st
 }
 
 export function buildToolRegistry(): RegisteredTool[] {
-  return [...(SHELL_ENABLED ? [shellTool] : []), screenshotTool, screenRecordTool, mouseTool, keyboardTool, inputSequenceTool, accessibilityQueryTool, accessibilityActionTool, localAuthStatusTool, ...buildAgentSessionTools(), ...buildCmuxTools()];
+  return [...(SHELL_ENABLED ? [shellTool] : []), screenshotTool, screenRecordTool, mouseTool, keyboardTool, inputSequenceTool, accessibilityQueryTool, accessibilityActionTool, localAuthStatusTool, ...buildAgentSessionTools(), ...buildCmuxTools(), ...buildVphoneTools()];
 }

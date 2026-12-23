@@ -64,11 +64,17 @@ function installLaunchAgent(shell: boolean): string {
   return path;
 }
 
-export function stopLaunchAgent(path = launchAgentPath()): boolean {
+function unloadLaunchAgent(path: string): void {
+  if (process.platform !== "darwin") return;
+  try { execFileSync("launchctl", ["unload", "-w", path], { stdio: "ignore" }); } catch {}
+}
+
+// launchctl finds the job by the label inside the plist, not by its path. A copy
+// of the plist in any directory therefore stops the real daemon, so tests must
+// pass their own `unload`.
+export function stopLaunchAgent(path = launchAgentPath(), unload: (path: string) => void = unloadLaunchAgent): boolean {
   if (!existsSync(path)) return false;
-  if (process.platform === "darwin") {
-    try { execFileSync("launchctl", ["unload", "-w", path], { stdio: "ignore" }); } catch {}
-  }
+  unload(path);
   rmSync(path);
   return true;
 }
