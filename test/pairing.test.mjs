@@ -56,8 +56,12 @@ test("the launch agent restarts on crashes but stays off after a clean logout ex
   const dir = mkdtempSync(join(tmpdir(), "launch-agents-"));
   const path = writeLaunchAgent(plist, dir);
   assert.equal(readFileSync(path, "utf8"), plist);
-  assert.equal(stopLaunchAgent(path), true);
-  assert.equal(stopLaunchAgent(path), false);
+  // Never call the real launchctl here: this plist has the label of the live daemon.
+  const unloaded = [];
+  const unload = (target) => { unloaded.push(target); };
+  assert.equal(stopLaunchAgent(path, unload), true);
+  assert.equal(stopLaunchAgent(path, unload), false);
+  assert.deepEqual(unloaded, [path]);
 });
 
 test("the launch agent only lets the agent run terminal commands when --shell is given", () => {
