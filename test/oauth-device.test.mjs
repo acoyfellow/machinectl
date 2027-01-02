@@ -110,4 +110,75 @@ describe("Managed OAuth device flow", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("retries transient fetch errors and 5xx/429 responses during device polling", async () => {
+    let attempts = 0;
+    const mockFetch = async () => {
+      attempts += 1;
+      if (attempts === 1) throw new TypeError("fetch failed");
+      if (attempts === 2) return new Response("bad gateway", { status: 502 });
+      if (attempts === 3) return new Response("rate limited", { status: 429 });
+      return Response.json({
+        access_token: "oauth:recovered",
+        refresh_token: "oauth:ref-recovered",
+        expires_in: 600,
+      });
+    };
+
+    const grant = await pollDeviceToken({
+      tokenEndpoint: "https://org.cloudflareaccess.com/token",
+      clientId: "cid-retry",
+      deviceCode: "dev-retry",
+      resourceUrl: "https://machinectl.example.com",
+      intervalSeconds: 2,
+      expiresInSeconds: 60,
+      fetcher: mockFetch,
+      sleep: async () => {},
+      now: () => 1_000_000,
+    });
+    assert.equal(attempts, 4);
+    assert.equal(grant.accessToken, "oauth:recovered");
+  });
+
+  it("fails immediately on terminal OAuth errors and times out when transient errors exceed deadline", async () => {
+    let terminalAttempts = 0;
+    await assert.rejects(
+      () =>
+        pollDeviceToken({
+          tokenEndpoint: "https://org.cloudflareaccess.com/token",
+          clientId: "cid-deny",
+          deviceCode: "dev-deny",
+          resourceUrl: "https://machinectl.example.com",
+          intervalSeconds: 2,
+          expiresInSeconds: 60,
+          fetcher: async () => {
+            terminalAttempts += 1;
+            return Response.json({ error: "access_denied" }, { status: 400 });
+          },
+          sleep: async () => {},
+          now: () => 1_000_000,
+        }),
+      /access_denied/,
+    );
+    assert.equal(terminalAttempts, 1);
+
+    let clock = 1_000_000;
+    await assert.rejects(
+      () =>
+        pollDeviceToken({
+          tokenEndpoint: "https://org.cloudflareaccess.com/token",
+          clientId: "cid-timeout",
+          deviceCode: "dev-timeout",
+          resourceUrl: "https://machinectl.example.com",
+          intervalSeconds: 5,
+          expiresInSeconds: 10,
+          fetcher: async () => {
+            throw new TypeError("fetch failed");
+          },
+          sleep: async (ms) => { clock += ms; },
+          now: () => clock,
+        }),
+      /timed out/,
+    );
+  });
 });
