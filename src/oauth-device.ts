@@ -178,15 +178,24 @@ export async function pollDeviceToken(params: {
 
   while (now() < deadline) {
     await sleep(intervalMs);
-    const response = await fetcher(params.tokenEndpoint, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-      body: new URLSearchParams({
-        client_id: params.clientId,
-        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-        device_code: params.deviceCode,
-      }),
-    });
+    let response: Response;
+    try {
+      response = await fetcher(params.tokenEndpoint, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+        body: new URLSearchParams({
+          client_id: params.clientId,
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          device_code: params.deviceCode,
+        }),
+      });
+    } catch {
+      // Transient network / DNS / TLS hiccup — keep polling until deadline.
+      continue;
+    }
+    if (response.status === 429 || response.status >= 500) {
+      continue;
+    }
     const body = (await response.json().catch(() => ({}))) as TokenResponse;
     if (response.ok && body.access_token) {
       const expiresIn = typeof body.expires_in === "number" ? body.expires_in : 900;
