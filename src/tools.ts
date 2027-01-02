@@ -11,6 +11,7 @@ import { buildCmuxTools } from "./cmux.js";
 import { childEnv } from "./child-env.js";
 import type { RegisteredTool, ToolHandler } from "./protocol.js";
 import { assertSafeShellCommand, redactSensitiveOutput } from "./security-guard.js";
+import { daemonInfoTool } from "./daemon-info.js";
 import { buildVphoneTools } from "./vphone.js";
 
 const SHELL_TIMEOUT_MS = boundedInt("MACHINECTL_SHELL_TIMEOUT", 60_000, 1_000, 24 * 60 * 60 * 1000);
@@ -82,7 +83,10 @@ function killTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals) {
 async function macScreenIsLocked(): Promise<boolean> {
   if (platform() !== "darwin") return false;
   try {
-    const result = await runBounded("/usr/sbin/ioreg", ["-n", "Root", "-d1", "-a"], 3_000, 512 * 1024);
+    const probe = process.env.MACHINECTL_SCREEN_LOCK_PROBE?.trim();
+    const result = probe
+      ? await runBounded("/bin/sh", ["-c", probe], 3_000, 512 * 1024)
+      : await runBounded("/usr/sbin/ioreg", ["-n", "Root", "-d1", "-a"], 3_000, 512 * 1024);
     if (result.code !== 0 || !result.stdout) return false;
     const match = /<key>CGSSessionScreenIsLocked<\/key>\s*<(true|false)\s*\/>/.exec(result.stdout);
     return match ? match[1] === "true" : false;
@@ -554,6 +558,7 @@ export function buildToolRegistry(): RegisteredTool[] {
     ...(GUI_ENABLED ? [mouseTool, keyboardTool, inputSequenceTool, accessibilityActionTool] : []),
     accessibilityQueryTool,
     localAuthStatusTool,
+    daemonInfoTool,
     ...buildAgentSessionTools(),
     ...buildCmuxTools(),
     ...buildVphoneTools(),
