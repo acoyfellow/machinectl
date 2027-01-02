@@ -39,7 +39,8 @@ import { loadDynamicRuntimeConfig, startDynamicRuntime } from "./dynamic-runtime
 import { shutdownAgentSessions } from "./agent-sessions.js";
 import { resolveAccessToken, type AccessTokenCache } from "./access-token.js";
 import { acquireInstanceLock, InstanceLockedError, type InstanceLock } from "./single-instance.js";
-import type { LaptopFrame, PublishedTool, RegisteredTool, WorkerFrame } from "./protocol.js";
+import { appendAuditEntry } from "./audit-log.js";
+import { parseWorkerFrame, type LaptopFrame, type PublishedTool, type RegisteredTool } from "./protocol.js";
 import { buildHandTools, type HandClient } from "./hand-adapter.js";
 import { MACHINE_LOGGED_OUT_CLOSE_CODE, machineConnectUrl, readMachineConfig, refusalIsFinal, type MachineConfig } from "./pairing.js";
 import { runCommand } from "./commands.js";
@@ -179,6 +180,7 @@ let reconnectTimer: NodeJS.Timeout | null = null;
 let reconnectWaiter: (() => void) | null = null;
 let reconnectImmediately = false;
 let activeSocket: WebSocket | null = null;
+let activeCallControllers: Map<string, AbortController> | null = null;
 const dynamic = catalog(publishedToolsFor(REGISTRY), (tools) => {
   const socket = activeSocket;
   if (!socket || socket.readyState !== WebSocket.OPEN) throw Error("offline");
@@ -367,24 +369,40 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>, a
       : null;
 
     const activeCalls = new Map<string, AbortController>();
+    activeCallControllers = activeCalls;
 
     ws.on("message", async (data) => {
-      let frame: WorkerFrame;
+      let parsedJson: unknown;
       try {
-        frame = JSON.parse(data.toString());
+        parsedJson = JSON.parse(data.toString());
       } catch {
+        return;
+      }
+      const frame = parseWorkerFrame(parsedJson);
+      if (!frame) {
+        logErr("dropped malformed relay frame");
         return;
       }
       switch (frame.type) {
         case "call": {
           if (activeCalls.has(frame.id)) return;
           if (inFlightCalls >= MAX_CONCURRENT_CALLS) {
+            const busyError = `machinectl busy: max ${MAX_CONCURRENT_CALLS} concurrent calls reached`;
             const busyFrame: LaptopFrame = {
               type: "result",
               id: frame.id,
               ok: false,
-              error: `machinectl busy: max ${MAX_CONCURRENT_CALLS} concurrent calls reached`,
+              error: busyError,
             };
+            appendAuditEntry({
+              callId: frame.id,
+              opId: frame.opId,
+              tool: frame.tool,
+              ok: false,
+              durationMs: 0,
+              resultBytes: Buffer.byteLength(busyError),
+              errorSummary: busyError,
+            });
             try { ws.send(JSON.stringify(busyFrame)); } catch {}
             return;
           }
@@ -392,6 +410,7 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>, a
           const controller = new AbortController();
           activeCalls.set(frame.id, controller);
           const startedAt = Date.now();
+          let replayed = false;
           let result: { ok: true; content: string } | { ok: false; error: string };
           try {
             const run = opLedger.run(frame.opId, () =>
@@ -399,17 +418,41 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>, a
                 ? dynamicCall(frame.tool, frame.args, controller.signal)
                 : dispatchCall(frame.tool, frame.args, controller.signal),
             );
+            replayed = run.replayed;
             if (run.replayed) log(`call ${frame.tool} opId ${frame.opId} already ran; replaying its result`);
             result = await run.promise;
           } finally {
             inFlightCalls -= 1;
             if (activeCalls.get(frame.id) === controller) activeCalls.delete(frame.id);
           }
-          if (controller.signal.aborted) return;
           const durationMs = Date.now() - startedAt;
+          if (controller.signal.aborted) {
+            appendAuditEntry({
+              callId: frame.id,
+              opId: frame.opId,
+              tool: frame.tool,
+              ok: false,
+              durationMs,
+              resultBytes: 0,
+              replayed,
+              aborted: true,
+            });
+            return;
+          }
+          const resultBytes = Buffer.byteLength(result.ok ? result.content : result.error);
+          appendAuditEntry({
+            callId: frame.id,
+            opId: frame.opId,
+            tool: frame.tool,
+            ok: result.ok,
+            durationMs,
+            resultBytes,
+            replayed,
+            ...(result.ok ? {} : { errorSummary: result.error }),
+          });
           const out: LaptopFrame = result.ok
-            ? { type: "result", id: frame.id, ok: true, content: result.content, metrics: { toolExecMs: durationMs, resultBytes: Buffer.byteLength(result.content) } }
-            : { type: "result", id: frame.id, ok: false, error: result.error, metrics: { toolExecMs: durationMs, resultBytes: Buffer.byteLength(result.error) } };
+            ? { type: "result", id: frame.id, ok: true, content: result.content, metrics: { toolExecMs: durationMs, resultBytes } }
+            : { type: "result", id: frame.id, ok: false, error: result.error, metrics: { toolExecMs: durationMs, resultBytes } };
           try {
             ws.send(JSON.stringify(out));
           } catch (err) {
@@ -417,7 +460,7 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>, a
           }
           log(
             `call ${frame.tool} → ${result.ok ? "ok" : "err"} (${
-              result.ok ? Buffer.byteLength(result.content) + "b" : result.error.slice(0, 60)
+              result.ok ? resultBytes + "b" : result.error.slice(0, 60)
             }, ${durationMs}ms)`,
           );
           return;
@@ -518,9 +561,21 @@ function banner() {
   }
 }
 
+function panicDisconnect() {
+  log("received SIGUSR1 — panic disconnect: aborting in-flight calls and severing relay");
+  if (activeCallControllers) {
+    for (const controller of activeCallControllers.values()) {
+      try { controller.abort(); } catch {}
+    }
+    activeCallControllers.clear();
+  }
+  requestShutdown("SIGUSR1");
+}
+
 process.on("SIGINT", () => requestShutdown("SIGINT"));
 process.on("SIGTERM", () => requestShutdown("SIGTERM"));
 process.on("SIGHUP", requestReconnect);
+process.on("SIGUSR1", panicDisconnect);
 
 try {
   instanceLock = acquireInstanceLock(MACHINE_NAME, URL_BASE);
