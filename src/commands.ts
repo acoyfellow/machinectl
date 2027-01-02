@@ -13,17 +13,26 @@ import {
   writeLaunchAgent,
   writeMachineConfig,
 } from "./pairing.js";
+import {
+  discoverOAuthMetadata,
+  oauthGrantPath,
+  pollDeviceToken,
+  readStoredOAuthGrant,
+  registerDeviceClient,
+  startDeviceAuthorization,
+  writeStoredOAuthGrant,
+} from "./oauth-device.js";
+import { assertSecureRelayUrl } from "./security-guard.js";
 
 const USAGE = `usage:
   machinectl                                    run the daemon
+  machinectl login --url <my-ax url> [--name <name>]
+                                                sign in with Access Managed OAuth Device Flow (no cloudflared required)
+  machinectl --self-check                       verify bundle and security modules load cleanly
   machinectl install-agent --url <my-ax url> [--name <name>] [--shell]
                                                 sign this computer in and start it at login
   machinectl logout <name> [--url <my-ax url>]  log another machine out (it stays out until you allow it in my-ax)
-  machinectl stop                               stop this machine's daemon and keep it off
-
-  Sign in first with: cloudflared access login <my-ax url>
-  A new machine waits for your approval in my-ax under Settings > Connections.
-  --shell lets the agent run terminal commands in your home folder.`;
+  machinectl stop                               stop this machine's daemon and keep it off`;
 
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -94,6 +103,52 @@ export async function runCommand(args: string[]): Promise<number | null> {
   if (command === "help" || command === "--help" || command === "-h") {
     console.log(USAGE);
     return 0;
+  }
+  if (command === "--self-check" || command === "self-check") {
+    assertSecureRelayUrl("https://machinectl.example.com");
+    console.log(JSON.stringify({ ok: true, node: process.version, configDir: configDir() }));
+    return 0;
+  }
+  if (command === "login") {
+    const url = flag(rest, "--url") ?? readMachineConfig()?.url ?? process.env.MACHINECTL_URL;
+    const name = (flag(rest, "--name") ?? readMachineConfig()?.name ?? defaultMachineName()).toLowerCase();
+    if (!url || !MACHINE_NAME_PATTERN.test(name)) {
+      console.error(USAGE);
+      return 2;
+    }
+    try {
+      const origin = assertSecureRelayUrl(url).origin;
+      const meta = await discoverOAuthMetadata(origin);
+      const existing = readStoredOAuthGrant();
+      let clientId = flag(rest, "--client-id") ?? (existing?.url === origin ? existing.clientId : undefined);
+      if (!clientId) {
+        if (!meta.registration_endpoint) {
+          throw new Error("Dynamic client registration is not advertised; pass --client-id <id>.");
+        }
+        clientId = await registerDeviceClient(meta.registration_endpoint, name);
+      }
+      const device = await startDeviceAuthorization(meta.device_authorization_endpoint, clientId, origin);
+      console.log("");
+      console.log(`[machinectl] Approve this device ("${name}") in any browser:`);
+      console.log(`  URL:  ${device.verification_uri_complete ?? device.verification_uri}`);
+      console.log(`  Code: ${device.user_code}`);
+      console.log("");
+      const grant = await pollDeviceToken({
+        tokenEndpoint: meta.token_endpoint,
+        clientId,
+        deviceCode: device.device_code,
+        resourceUrl: origin,
+        ...(device.interval !== undefined ? { intervalSeconds: device.interval } : {}),
+        expiresInSeconds: device.expires_in,
+      });
+      writeStoredOAuthGrant(grant);
+      writeMachineConfig({ url: origin, name });
+      console.log(`[machinectl] signed in as "${name}" (saved ${oauthGrantPath()})`);
+      return 0;
+    } catch (error) {
+      console.error(`[machinectl] ${(error as Error).message}`);
+      return 1;
+    }
   }
   if (command === "install-agent") {
     const url = flag(rest, "--url") ?? readMachineConfig()?.url ?? process.env.MACHINECTL_URL;

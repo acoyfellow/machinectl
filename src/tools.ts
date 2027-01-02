@@ -10,6 +10,7 @@ import { accessibilityAction, accessibilityQuery } from "./accessibility.js";
 import { buildCmuxTools } from "./cmux.js";
 import { childEnv } from "./child-env.js";
 import type { RegisteredTool, ToolHandler } from "./protocol.js";
+import { assertSafeShellCommand, redactSensitiveOutput } from "./security-guard.js";
 import { buildVphoneTools } from "./vphone.js";
 
 const SHELL_TIMEOUT_MS = boundedInt("MACHINECTL_SHELL_TIMEOUT", 60_000, 1_000, 24 * 60 * 60 * 1000);
@@ -28,6 +29,7 @@ const LOCAL_AUTH_STATUS_MAX_BYTES = 16 * 1024;
 const LOCAL_AUTH_STATUS_CACHE_MS = 60_000;
 const activeShells = new Set<ReturnType<typeof spawn>>();
 const SHELL_ENABLED = process.env.MACHINECTL_ENABLE_SHELL === "1" || process.env.MACHINECTL_ENABLE_SHELL === "true";
+const GUI_ENABLED = process.env.MACHINECTL_ENABLE_GUI === "1" || process.env.MACHINECTL_ENABLE_GUI === "true";
 
 const allowedCwds = (process.env.MACHINECTL_ALLOWED_PATHS ?? "")
   .split(",")
@@ -79,17 +81,9 @@ function killTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals) {
  */
 async function macScreenIsLocked(): Promise<boolean> {
   if (platform() !== "darwin") return false;
-  // Test-only probe override: a shell command whose stdout stands in for the
-  // ioreg plist. Never set in production; the default is the real ioreg read.
-  const probeOverride = process.env.MACHINECTL_SCREEN_LOCK_PROBE;
   try {
-    const result = probeOverride
-      ? await runBounded("bash", ["-lc", probeOverride], 3_000, 512 * 1024)
-      : await runBounded("/usr/sbin/ioreg", ["-n", "Root", "-d1", "-a"], 3_000, 512 * 1024);
+    const result = await runBounded("/usr/sbin/ioreg", ["-n", "Root", "-d1", "-a"], 3_000, 512 * 1024);
     if (result.code !== 0 || !result.stdout) return false;
-    // The console-user session dict is emitted as an inline plist. A regex is
-    // sufficient and avoids a plist parser dependency: the key is immediately
-    // followed by its boolean element.
     const match = /<key>CGSSessionScreenIsLocked<\/key>\s*<(true|false)\s*\/>/.exec(result.stdout);
     return match ? match[1] === "true" : false;
   } catch {
@@ -139,8 +133,14 @@ const shellTool = tool(
   async ({ command, cwd, timeoutMs }, signal) => new Promise<string>(async (resolve, reject) => {
     if (signal?.aborted) { reject(new Error("shell cancelled")); return; }
     let safeCwd: string | undefined;
-    try { safeCwd = await resolveShellCwd(cwd); } catch (error) { reject(error); return; }
-    const child = spawn("bash", ["-lc", command], { cwd: safeCwd, env: shellEnv(), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
+    try {
+      assertSafeShellCommand(command);
+      safeCwd = await resolveShellCwd(cwd);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const child = spawn("bash", ["-c", command], { cwd: safeCwd, env: shellEnv(), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
     activeShells.add(child);
     let stdout = "";
     let stderr = "";
@@ -176,7 +176,8 @@ const shellTool = tool(
     child.on("error", (error) => { cleanup(); if (!settled) { settled = true; reject(error); } });
     child.on("close", (code) => {
       cleanup(); if (settled) return; settled = true;
-      resolve(`Exit code: ${code ?? "?"}\n${stdout}${stderr.trim() ? `\n--- stderr ---\n${stderr}` : ""}`.trim());
+      const raw = `Exit code: ${code ?? "?"}\n${stdout}${stderr.trim() ? `\n--- stderr ---\n${stderr}` : ""}`.trim();
+      resolve(redactSensitiveOutput(raw));
     });
   }),
 );
@@ -546,5 +547,15 @@ function run(command: string, args: string[]): Promise<{ code: number | null; st
 }
 
 export function buildToolRegistry(): RegisteredTool[] {
-  return [...(SHELL_ENABLED ? [shellTool] : []), screenshotTool, screenRecordTool, mouseTool, keyboardTool, inputSequenceTool, accessibilityQueryTool, accessibilityActionTool, localAuthStatusTool, ...buildAgentSessionTools(), ...buildCmuxTools(), ...buildVphoneTools()];
+  return [
+    ...(SHELL_ENABLED ? [shellTool] : []),
+    screenshotTool,
+    screenRecordTool,
+    ...(GUI_ENABLED ? [mouseTool, keyboardTool, inputSequenceTool, accessibilityActionTool] : []),
+    accessibilityQueryTool,
+    localAuthStatusTool,
+    ...buildAgentSessionTools(),
+    ...buildCmuxTools(),
+    ...buildVphoneTools(),
+  ];
 }

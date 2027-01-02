@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { z } from "zod";
+import { childEnv } from "./child-env.js";
 import type { RegisteredTool } from "./protocol.js";
 
 export const HAND_TOOL_PREFIX = "hand_";
@@ -26,7 +27,10 @@ export class HandClient {
   constructor(private readonly binary: string, private readonly args: string[] = ["mcp"]) {}
 
   async start(): Promise<McpTool[]> {
-    this.child = spawn(this.binary, this.args, { stdio: ["pipe", "pipe", "pipe"] });
+    this.child = spawn(this.binary, this.args, {
+      env: childEnv("MACHINECTL_HAND_ENV_PASSTHROUGH"),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     this.child.stdout.on("data", (chunk: Buffer) => this.onData(chunk.toString()));
     this.child.on("exit", () => this.failAll("hand exited"));
     await this.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "machinectl", version: "0" } });

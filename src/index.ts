@@ -43,9 +43,14 @@ import type { LaptopFrame, PublishedTool, RegisteredTool, WorkerFrame } from "./
 import { buildHandTools, type HandClient } from "./hand-adapter.js";
 import { MACHINE_LOGGED_OUT_CLOSE_CODE, machineConnectUrl, readMachineConfig, refusalIsFinal, type MachineConfig } from "./pairing.js";
 import { runCommand } from "./commands.js";
+import { createProxyAgent } from "./http-proxy.js";
 import { OpLedger } from "./op-ledger.js";
+import { resolveOAuthBearer } from "./oauth-device.js";
+import { assertSecureRelayUrl, redactSensitiveOutput } from "./security-guard.js";
 
 const opLedger = new OpLedger();
+const MAX_CONCURRENT_CALLS = 4;
+let inFlightCalls = 0;
 
 // ─── config ──────────────────────────────────────────────────────────────
 const COMMAND_EXIT = await runCommand(process.argv.slice(2));
@@ -154,12 +159,13 @@ async function dispatchCall(
     };
   }
   try {
-    const content = await t.handler(parsed.data, signal);
-    return { ok: true, content: typeof content === "string" ? content : String(content) };
+    const raw = await t.handler(parsed.data, signal);
+    const content = redactSensitiveOutput(typeof raw === "string" ? raw : String(raw));
+    return { ok: true, content };
   } catch (err) {
     return {
       ok: false,
-      error: `${toolName}: ${(err as Error).message || String(err)}`,
+      error: redactSensitiveOutput(`${toolName}: ${(err as Error).message || String(err)}`),
     };
   }
 }
@@ -271,29 +277,44 @@ function releaseInstanceLock() {
   instanceLock = undefined;
 }
 
+async function resolveConnectAuthHeaders(): Promise<{ headers: Record<string, string>; mode: "oauth" | "access" }> {
+  try {
+    const oauth = await resolveOAuthBearer(URL_BASE);
+    if (oauth) {
+      return { headers: { authorization: `Bearer ${oauth.token}` }, mode: "oauth" };
+    }
+  } catch (err) {
+    logErr(`managed oauth refresh failed, trying cloudflared fallback: ${(err as Error).message}`);
+  }
+  const accessToken = getAccessToken();
+  if (accessToken) {
+    return { headers: { "cf-access-token": accessToken }, mode: "access" };
+  }
+  throw new Error(
+    `No Managed OAuth grant or Cloudflare Access token found for ${URL_BASE}.\n` +
+      `Run:  machinectl login --url ${URL_BASE}\n` +
+      `Or:   cloudflared access login ${URL_BASE}`,
+  );
+}
+
 async function connectOnce(): Promise<void> {
   if (!URL_BASE) {
     throw new Error("MACHINECTL_URL is required. Set it to your trusted compatible Worker endpoint, e.g. https://machinectl.example.com.");
   }
-  const accessToken = getAccessToken();
-  if (!accessToken) {
-    throw new Error(
-      `No Cloudflare Access token found for ${URL_BASE}.\n` +
-        `Run:  cloudflared access login ${URL_BASE}\n` +
-        `Or set MACHINECTL_ACCESS_TOKEN=... in the environment for testing.`,
-    );
-  }
-
+  assertSecureRelayUrl(URL_BASE);
+  const auth = await resolveConnectAuthHeaders();
+  log(`auth mode: ${auth.mode}`);
   const wsUrl = MACHINE_CONFIG ? machineConnectUrl(URL_BASE, MACHINE_CONFIG.name) : URL_BASE.replace(/^http(s?):/, "ws$1:") + "/machinectl/connect";
-  return connectWith(wsUrl, { "cf-access-token": accessToken });
+  return connectWith(wsUrl, auth.headers, auth.mode);
 }
 
-async function connectWith(wsUrl: string, authHeaders: Record<string, string>): Promise<void> {
+async function connectWith(wsUrl: string, authHeaders: Record<string, string>, authMode: "oauth" | "access"): Promise<void> {
   log(`connecting to ${wsUrl} as "${MACHINE_NAME}"`);
+  const agent = createProxyAgent();
 
   const ws = new WebSocket(wsUrl, {
+    ...(agent ? { agent } : {}),
     headers: authHeaders,
-    // 10s handshake timeout — fast failure beats waiting for TCP to give up.
     handshakeTimeout: 10_000,
   });
   activeSocket = ws;
@@ -337,6 +358,14 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>): 
       }
     }, PING_INTERVAL_MS);
 
+    const refreshTimer = authMode === "oauth"
+      ? setInterval(() => {
+          void resolveOAuthBearer(URL_BASE).catch((err) => {
+            logErr(`background oauth refresh error: ${(err as Error).message}`);
+          });
+        }, 5 * 60_000)
+      : null;
+
     const activeCalls = new Map<string, AbortController>();
 
     ws.on("message", async (data) => {
@@ -349,17 +378,33 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>): 
       switch (frame.type) {
         case "call": {
           if (activeCalls.has(frame.id)) return;
+          if (inFlightCalls >= MAX_CONCURRENT_CALLS) {
+            const busyFrame: LaptopFrame = {
+              type: "result",
+              id: frame.id,
+              ok: false,
+              error: `machinectl busy: max ${MAX_CONCURRENT_CALLS} concurrent calls reached`,
+            };
+            try { ws.send(JSON.stringify(busyFrame)); } catch {}
+            return;
+          }
+          inFlightCalls += 1;
           const controller = new AbortController();
           activeCalls.set(frame.id, controller);
           const startedAt = Date.now();
-          const run = opLedger.run(frame.opId, () =>
-            frame.tool.startsWith("dyn_")
-              ? dynamicCall(frame.tool, frame.args, controller.signal)
-              : dispatchCall(frame.tool, frame.args, controller.signal),
-          );
-          if (run.replayed) log(`call ${frame.tool} opId ${frame.opId} already ran; replaying its result`);
-          const result = await run.promise;
-          if (activeCalls.get(frame.id) === controller) activeCalls.delete(frame.id);
+          let result: { ok: true; content: string } | { ok: false; error: string };
+          try {
+            const run = opLedger.run(frame.opId, () =>
+              frame.tool.startsWith("dyn_")
+                ? dynamicCall(frame.tool, frame.args, controller.signal)
+                : dispatchCall(frame.tool, frame.args, controller.signal),
+            );
+            if (run.replayed) log(`call ${frame.tool} opId ${frame.opId} already ran; replaying its result`);
+            result = await run.promise;
+          } finally {
+            inFlightCalls -= 1;
+            if (activeCalls.get(frame.id) === controller) activeCalls.delete(frame.id);
+          }
           if (controller.signal.aborted) return;
           const durationMs = Date.now() - startedAt;
           const out: LaptopFrame = result.ok
@@ -395,6 +440,7 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>): 
 
     ws.on("close", (code, reason) => {
       clearInterval(pingTimer);
+      if (refreshTimer) clearInterval(refreshTimer);
       if (activeSocket === ws) activeSocket = null;
       if (connectionStableTimer) {
         clearTimeout(connectionStableTimer);
@@ -463,6 +509,9 @@ function banner() {
   if (MACHINE_CONFIG) log(`signed in as machine "${MACHINE_CONFIG.name}" with your my-ax login`);
   if (!REGISTRY.some((t) => t.name === "shell")) {
     log("[!] shell is terminal-equivalent and stays disabled until MACHINECTL_ENABLE_SHELL=1");
+  }
+  if (!REGISTRY.some((t) => t.name === "keyboard")) {
+    log("[!] GUI input (mouse/keyboard/accessibility_action) stays disabled until MACHINECTL_ENABLE_GUI=1");
   }
   if ((process.env.MACHINECTL_ENABLE_PI === "1" || process.env.MACHINECTL_ENABLE_PI === "true") && !process.env.MACHINECTL_ALLOWED_PATHS) {
     log("[!] pi RPC tools require MACHINECTL_ALLOWED_PATHS and were not enabled");
