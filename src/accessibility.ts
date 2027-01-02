@@ -125,12 +125,8 @@ export async function accessibilityQuery(query: AccessibilityQuery): Promise<str
   return JSON.stringify({ op: query.op, nodes: (parsed.nodes ?? []).map(register) }, null, 2);
 }
 
-export async function accessibilityAction(action: AccessibilityAction): Promise<string> {
-  if (platform() !== "darwin") throw new Error("accessibility_action is currently implemented only on macOS");
-  cleanupCache();
-  const cached = elementCache.get(action.elementId);
-  if (!cached) throw new Error("Unknown or expired accessibility elementId. Query again before acting.");
-  const source = `import ApplicationServices\nlet token = "${swiftJson(cached.token)}"\nguard let bits = UInt(token.replacingOccurrences(of: "0x", with: ""), radix: 16), let pointer = UnsafeRawPointer(bitPattern: bits) else { fputs("invalid accessibility token\\n", stderr); exit(2) }\nlet element = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue() as! AXUIElement\nlet op = "${swiftJson(action.op)}"\nif op == "activate" || op == "press" { if AXUIElementPerformAction(element, kAXPressAction as CFString) != .success { exit(1) } } else if op == "focus" { if AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) != .success { exit(1) } } else if op == "setValue" { if AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, "${swiftJson(action.value ?? "")}" as CFString) != .success { exit(1) } }\nprint("ok")`;
-  await runSwift(source);
-  return `Accessibility action completed: ${action.op}`;
+export async function accessibilityAction(_action: AccessibilityAction): Promise<string> {
+  throw new Error(
+    "accessibility_action is disabled for safety: raw AXUIElement pointers cannot be dereferenced across helper processes. Use the hand adapter (hand.coey.dev) for GUI actions.",
+  );
 }

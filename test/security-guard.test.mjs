@@ -1,3 +1,4 @@
+import { accessibilityAction } from "../dist/accessibility.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -18,6 +19,10 @@ describe("assertSecureRelayUrl", () => {
     assert.throws(() => assertSecureRelayUrl("http://my.ax.cloudflare.dev"), /insecure/i);
     assert.throws(() => assertSecureRelayUrl("ftp://example.com"), /insecure/i);
     assert.throws(() => assertSecureRelayUrl("not-a-url"), /Invalid/);
+  });
+
+  it("fails closed on accessibilityAction instead of dereferencing cross-process AXUIElement pointers", async () => {
+    await assert.rejects(() => accessibilityAction({ elementId: "fake", op: "press" }), /disabled for safety/i);
   });
 });
 
