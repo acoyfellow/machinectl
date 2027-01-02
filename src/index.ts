@@ -33,6 +33,9 @@ import WebSocket from "ws";
 import { execFileSync } from "node:child_process";
 import { hostname } from "node:os";
 import { buildToolRegistry, shutdownTools } from "./tools.js";
+import { catalog } from "./catalog.js";
+import { project } from "./projection.js";
+import { loadDynamicRuntimeConfig, startDynamicRuntime } from "./dynamic-runtime.js";
 import { shutdownAgentSessions } from "./agent-sessions.js";
 import { resolveAccessToken, type AccessTokenCache } from "./access-token.js";
 import { acquireInstanceLock, InstanceLockedError, type InstanceLock } from "./single-instance.js";
@@ -170,6 +173,28 @@ let reconnectTimer: NodeJS.Timeout | null = null;
 let reconnectWaiter: (() => void) | null = null;
 let reconnectImmediately = false;
 let activeSocket: WebSocket | null = null;
+const dynamic = catalog(publishedToolsFor(REGISTRY), (tools) => {
+  const socket = activeSocket;
+  if (!socket || socket.readyState !== WebSocket.OPEN) throw Error("offline");
+  socket.send(JSON.stringify({ type: "hello", machineName: MACHINE_NAME, tools }));
+});
+let approved: ReturnType<typeof project> | undefined;
+let dynamicRuntime: ReturnType<typeof startDynamicRuntime> | null = null;
+export function bindApprovedTools(host: Parameters<typeof project>[1]) {
+  if (approved) throw Error("already bound");
+  const bound = project(dynamic, host);
+  approved = bound;
+  return { install: bound.install, revoke: bound.revoke };
+}
+async function dynamicCall(name: string, args: unknown, signal: AbortSignal) {
+  try {
+    if (!approved) throw Error("broker unavailable");
+    const content = await approved.invoke(name, args, signal);
+    return { ok: true as const, content };
+  } catch {
+    return { ok: false as const, error: "dynamic tool unavailable" };
+  }
+}
 
 function cancelReconnectTimer() {
   if (reconnectTimer) {
@@ -287,9 +312,10 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>): 
       const hello: LaptopFrame = {
         type: "hello",
         machineName: MACHINE_NAME,
-        tools: publishedToolsFor(REGISTRY),
+        tools: dynamic.snapshot(),
       };
       ws.send(JSON.stringify(hello));
+      dynamicRuntime?.reconcile();
       // Mark the connection stable after STABLE_CONNECTION_MS without
       // a drop; that resets the backoff for next time.
       if (connectionStableTimer) clearTimeout(connectionStableTimer);
@@ -326,7 +352,11 @@ async function connectWith(wsUrl: string, authHeaders: Record<string, string>): 
           const controller = new AbortController();
           activeCalls.set(frame.id, controller);
           const startedAt = Date.now();
-          const run = opLedger.run(frame.opId, () => dispatchCall(frame.tool, frame.args, controller.signal));
+          const run = opLedger.run(frame.opId, () =>
+            frame.tool.startsWith("dyn_")
+              ? dynamicCall(frame.tool, frame.args, controller.signal)
+              : dispatchCall(frame.tool, frame.args, controller.signal),
+          );
           if (run.replayed) log(`call ${frame.tool} opId ${frame.opId} already ran; replaying its result`);
           const result = await run.promise;
           if (activeCalls.get(frame.id) === controller) activeCalls.delete(frame.id);
@@ -456,6 +486,11 @@ try {
 process.on("exit", releaseInstanceLock);
 
 banner();
+const dynCfg = loadDynamicRuntimeConfig(MACHINE_NAME);
+if (dynCfg) {
+  dynamicRuntime = startDynamicRuntime({ ...dynCfg, log }, bindApprovedTools);
+  log(`dynamic tool runtime active (dir=${dynCfg.dir}, owner=${dynCfg.owner})`);
+}
 
 runForever().then(() => {
   HAND_CLIENT?.stop();
