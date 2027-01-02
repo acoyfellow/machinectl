@@ -34,6 +34,7 @@ import { execFileSync } from "node:child_process";
 import { hostname } from "node:os";
 import { buildToolRegistry, shutdownTools } from "./tools.js";
 import { shutdownAgentSessions } from "./agent-sessions.js";
+import { resolveAccessToken, type AccessTokenCache } from "./access-token.js";
 import { acquireInstanceLock, InstanceLockedError, type InstanceLock } from "./single-instance.js";
 import type { LaptopFrame, PublishedTool, RegisteredTool, WorkerFrame } from "./protocol.js";
 import { buildHandTools, type HandClient } from "./hand-adapter.js";
@@ -72,27 +73,39 @@ function logErr(...args: unknown[]) {
 /** Pull the cached Cloudflare Access JWT for URL_BASE via cloudflared.
  *  Returns null if cloudflared isn't installed or the user hasn't
  *  logged in yet (so the caller can emit a friendly error). */
-let cachedAccessToken: string | null | undefined;
+let explicitAccessToken: string | null = null;
+let accessTokenCache: AccessTokenCache = { token: null, cachedAt: 0 };
 
-function getAccessToken(): string | null {
-  if (cachedAccessToken !== undefined) return cachedAccessToken;
-  const explicit = process.env.MACHINECTL_ACCESS_TOKEN;
-  if (explicit) {
-    cachedAccessToken = explicit;
-    delete process.env.MACHINECTL_ACCESS_TOKEN;
-    return cachedAccessToken;
-  }
+function invalidateAccessTokenCache() {
+  accessTokenCache = { token: null, cachedAt: 0 };
+}
+
+function readAccessTokenFromCloudflared(): string | null {
   try {
     const tok = execFileSync("cloudflared", ["access", "token", `--app=${URL_BASE}`], {
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    cachedAccessToken = tok || null;
-    return cachedAccessToken;
+    return tok || null;
   } catch {
-    cachedAccessToken = null;
-    return cachedAccessToken;
+    return null;
   }
+}
+
+function getAccessToken(): string | null {
+  const explicit = process.env.MACHINECTL_ACCESS_TOKEN;
+  if (explicit) {
+    explicitAccessToken = explicit;
+    delete process.env.MACHINECTL_ACCESS_TOKEN;
+  }
+  const resolution = resolveAccessToken({
+    explicit: explicitAccessToken,
+    cache: accessTokenCache,
+    now: Date.now(),
+    readToken: readAccessTokenFromCloudflared,
+  });
+  accessTokenCache = resolution.cache;
+  return resolution.token;
 }
 
 // ─── tool dispatch ───────────────────────────────────────────────────────
@@ -154,6 +167,8 @@ let shuttingDown = false;
 let currentBackoff = RECONNECT_MIN_MS;
 let connectionStableTimer: NodeJS.Timeout | null = null;
 let reconnectTimer: NodeJS.Timeout | null = null;
+let reconnectWaiter: (() => void) | null = null;
+let reconnectImmediately = false;
 let activeSocket: WebSocket | null = null;
 
 function cancelReconnectTimer() {
@@ -161,19 +176,56 @@ function cancelReconnectTimer() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  reconnectWaiter = null;
 }
 
-function closeActiveSocket(code = 1001, reason = "machinectl shutting down") {
+function wakeReconnectTimer(): boolean {
+  const wake = reconnectWaiter;
+  if (!wake) return false;
+  wake();
+  return true;
+}
+
+function waitForReconnect(delay: number): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      reconnectWaiter = null;
+      resolve();
+    };
+    reconnectWaiter = settle;
+    reconnectTimer = setTimeout(settle, delay);
+  });
+}
+
+function closeActiveSocket(code = 1001, reason = "machinectl shutting down", force = false) {
   const socket = activeSocket;
   activeSocket = null;
   if (!socket) return;
   try {
     if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
-      socket.close(code, reason);
+      if (force) socket.terminate();
+      else socket.close(code, reason);
     }
   } catch {
     try { socket.terminate(); } catch {}
   }
+}
+
+function requestReconnect() {
+  if (shuttingDown) return;
+  log("received SIGHUP; reconnecting");
+  invalidateAccessTokenCache();
+  currentBackoff = RECONNECT_MIN_MS;
+  if (wakeReconnectTimer()) return;
+  reconnectImmediately = true;
+  closeActiveSocket(1012, "machinectl reconnect requested", true);
 }
 
 function requestShutdown(reason: string) {
@@ -360,13 +412,10 @@ async function runForever(): Promise<void> {
       logErr((err as Error).message);
     }
     if (shuttingDown) break;
-    log(`reconnecting in ${Math.round(currentBackoff / 1000)}s`);
-    await new Promise<void>((resolve) => {
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        resolve();
-      }, currentBackoff);
-    });
+    const reconnectDelay = reconnectImmediately ? 0 : currentBackoff;
+    reconnectImmediately = false;
+    log(`reconnecting in ${Math.round(reconnectDelay / 1000)}s`);
+    await waitForReconnect(reconnectDelay);
     if (shuttingDown) break;
     if (holdBackoff) holdBackoff = false;
     else currentBackoff = Math.min(currentBackoff * 2, RECONNECT_MAX_MS);
@@ -392,6 +441,7 @@ function banner() {
 
 process.on("SIGINT", () => requestShutdown("SIGINT"));
 process.on("SIGTERM", () => requestShutdown("SIGTERM"));
+process.on("SIGHUP", requestReconnect);
 
 try {
   instanceLock = acquireInstanceLock(MACHINE_NAME, URL_BASE);
