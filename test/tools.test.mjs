@@ -54,7 +54,7 @@ function rgbaPng(red, green, blue, alpha = 255) {
 }
 
 test("default registry exposes read-only core controls without optional GUI or harness tools", () => {
-  assert.deepEqual(parseRun(coreSource, { MACHINECTL_ENABLE_GUI: "" }), ["screenshot", "screen_record", "accessibility_query", "local_auth_status"]);
+  assert.deepEqual(parseRun(coreSource, { MACHINECTL_ENABLE_GUI: "" }), ["screenshot", "screen_record", "accessibility_query", "local_auth_status", "daemon_info"]);
 });
 
 test("the default registry withholds terminal-equivalent shell", () => {

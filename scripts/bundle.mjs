@@ -7,16 +7,16 @@ const esbuildCandidates = [
 ];
 
 const esbuildBin = esbuildCandidates.find((candidate) => existsSync(candidate));
-if (!esbuildBin) {
-  throw new Error("esbuild binary not found");
-}
+const runner = esbuildBin ?? (process.platform === "win32" ? "npx.cmd" : "npx");
+const prefixArgs = esbuildBin ? [] : ["--yes", "esbuild"];
 
 mkdirSync(resolve(process.cwd(), "dist"), { recursive: true });
 const outFile = resolve(process.cwd(), "dist/machinectl.mjs");
 
 execFileSync(
-  esbuildBin,
+  runner,
   [
+    ...prefixArgs,
     "src/index.ts",
     "--bundle",
     "--platform=node",
